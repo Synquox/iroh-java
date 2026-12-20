@@ -8,9 +8,7 @@ use crossbeam_channel::Sender as MpscSender;
 use crossbeam_channel::unbounded as mpsc_channel;
 use iroh::Endpoint;
 use iroh::EndpointAddr;
-use iroh::RelayMap;
 use iroh::RelayMode;
-use iroh::RelayUrl;
 use iroh::Watcher;
 use iroh::endpoint::Connection;
 use iroh::endpoint::RecvStream;
@@ -166,6 +164,15 @@ impl CallbackHandle {
 
 impl_java_wrapped!(EndpointBundle, "ptrEndpointBundle");
 
+fn retain_direct_addrs(addr: &mut EndpointAddr) {
+    addr.addrs.retain(|transport| transport.is_ip());
+}
+
+fn direct_ticket(addr: &mut EndpointAddr) -> String {
+    retain_direct_addrs(addr);
+    EndpointTicket::new(addr.clone()).to_string()
+}
+
 type CallbackReceiver = MpscReceiver<Option<CallbackResult>>;
 
 impl_java_wrapped!(CallbackReceiver, "ptrCallbackReceiver");
@@ -184,26 +191,13 @@ fn init_endpoint_bundle<'local>(
         let entry = env.get_object_array_element(&alpns, i)?;
         alpns_vec.push(env.convert_byte_array(JByteArray::from(entry))?);
     }
-    let relay_mode = if relays.is_null() {
-        RelayMode::Default
-    } else {
-        let relays_len = env.get_array_length(&relays)?;
-        let mut relays_vec = Vec::with_capacity(relays_len as usize);
-        for i in 0..relays_len {
-            let entry = env.get_object_array_element(&relays, i)?;
-            relays_vec.push(RelayUrl::from_str(&String::from(
-                env.get_string(&JString::from(entry))?,
-            ))?);
-        }
-        RelayMode::Custom(RelayMap::from_iter(relays_vec))
-    };
+    let _ = relays;
     let runtime = Arc::new(tokio::runtime::Runtime::new()?);
-    // TODO: more comprehensive options for Endpoint configuration
     let endpoint = runtime.block_on(
         Endpoint::builder(presets::Minimal)
-            .relay_mode(relay_mode)
+            .relay_mode(RelayMode::Disabled)
+            .clear_address_lookup()
             .alpns(alpns_vec)
-            .proxy_from_env()
             .bind(),
     )?;
     let (sender, receiver) = mpsc_channel();
@@ -288,10 +282,10 @@ fn addr_endpoint_bundle<'local>(
     bundle: JObject<'local>,
 ) -> anyhow::Result<JString<'local>> {
     let bundle = unsafe { EndpointBundle::get_from_jobject(env, &bundle)? };
-    let addr = bundle.endpoint.addr();
+    let mut addr = bundle.endpoint.addr();
     drop(bundle);
-    let ticket = EndpointTicket::new(addr);
-    Ok(env.new_string(ticket.to_string())?)
+    let ticket = direct_ticket(&mut addr);
+    Ok(env.new_string(ticket)?)
 }
 
 #[export(Java_link_e4mc_iroh_Native_watchAddrEndpointBundle)]
@@ -308,9 +302,13 @@ fn watch_addr_endpoint_bundle<'local>(
     };
     bundle.runtime.spawn(async move {
         let mut watch = bundle.endpoint.watch_addr();
-        while let Ok(addr) = watch.updated().await {
-            let ticket = EndpointTicket::new(addr).to_string();
-            handle.resolve_multi(move |env| Ok(env.new_string(ticket.to_string())?.into()));
+        while let Ok(mut addr) = watch.updated().await {
+            retain_direct_addrs(&mut addr);
+            if addr.addrs.is_empty() {
+                continue;
+            }
+            let ticket = direct_ticket(&mut addr);
+            handle.resolve_multi(move |env| Ok(env.new_string(ticket)?.into()));
         }
         handle.resolve(|_| Ok(JObject::null()));
     });
@@ -330,12 +328,9 @@ fn online_endpoint_bundle<'local>(
         sender: bundle.sender,
     };
     bundle.runtime.spawn(async move {
-        bundle.endpoint.online().await;
-        handle.resolve(move |env| {
-            let addr = bundle.endpoint.addr();
-            let ticket = EndpointTicket::new(addr);
-            Ok(env.new_string(ticket.to_string())?.into())
-        });
+        let mut addr = bundle.endpoint.addr();
+        let ticket = direct_ticket(&mut addr);
+        handle.resolve(move |env| Ok(env.new_string(ticket)?.into()));
     });
     Ok(())
 }
@@ -428,7 +423,14 @@ fn connect_endpoint_bundle<'local>(
     };
     let alpn = env.convert_byte_array(alpn)?;
     let addr: String = env.get_string(&addr)?.into();
-    let addr: EndpointAddr = EndpointTicket::from_str(&addr)?.into();
+    let mut addr: EndpointAddr = EndpointTicket::from_str(&addr)?.into();
+    retain_direct_addrs(&mut addr);
+    if addr.addrs.is_empty() {
+        handle.reject(anyhow!(
+            "share code has no direct IP addresses; direct connection is impossible. Ask the host to check IPv6, UPnP/NAT-PMP/PCP, or port forwarding"
+        ));
+        return Ok(());
+    }
     bundle.runtime.clone().spawn(async move {
         match bundle.endpoint.connect(addr, &alpn).await {
             Ok(conn) => {
@@ -840,7 +842,7 @@ fn sanitize_ticket<'local>(
 ) -> anyhow::Result<JString<'local>> {
     let ticket: String = env.get_string(&ticket)?.into();
     let mut ticket: EndpointAddr = EndpointTicket::from_str(&ticket)?.into();
-    ticket.addrs.retain(|e| e.is_relay());
+    retain_direct_addrs(&mut ticket);
     let ticket = EndpointTicket::new(ticket);
     Ok(env.new_string(ticket.to_string())?)
 }
