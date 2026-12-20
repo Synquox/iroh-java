@@ -1,6 +1,7 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::anyhow;
 use crossbeam_channel::Receiver as MpscReceiver;
@@ -107,6 +108,7 @@ struct EndpointBundle {
     runtime: Arc<Runtime>,
     endpoint: Endpoint,
     sender: MpscSender<Option<CallbackResult>>,
+    cached_reflexive: Option<SocketAddr>,
 }
 
 struct CallbackHandle {
@@ -173,6 +175,122 @@ fn direct_ticket(addr: &mut EndpointAddr) -> String {
     EndpointTicket::new(addr.clone()).to_string()
 }
 
+fn stun_probe_servers(stun_servers: &[String], timeout: Duration) -> Option<(u16, SocketAddr)> {
+    let sock = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)).ok()?;
+    let local_port = sock.local_addr().ok()?.port();
+    let _ = sock.set_read_timeout(Some(timeout));
+    let _ = sock.set_write_timeout(Some(timeout));
+
+    let tx_id: [u8; 12] = {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let bytes = nanos.to_be_bytes();
+        let mut id = [0u8; 12];
+        id.copy_from_slice(&bytes[4..16]);
+        id
+    };
+
+    let mut req = [0u8; 20];
+    req[0..2].copy_from_slice(&0x0001u16.to_be_bytes());
+    req[2..4].copy_from_slice(&0u16.to_be_bytes());
+    req[4..8].copy_from_slice(&0x2112A442u32.to_be_bytes());
+    req[8..20].copy_from_slice(&tx_id);
+
+    let mut buf = [0u8; 512];
+    for server in stun_servers {
+        let Ok(mut addrs) = server.to_socket_addrs() else {
+            continue;
+        };
+        let Some(target) = addrs.find(|a| a.is_ipv4()) else {
+            continue;
+        };
+        if sock.send_to(&req, target).is_err() {
+            continue;
+        }
+        if let Ok((len, _)) = sock.recv_from(&mut buf) {
+            if let Some(reflexive) = parse_stun_binding_response(&buf[..len], &tx_id) {
+                return Some((local_port, reflexive));
+            }
+        }
+    }
+    None
+}
+
+fn parse_stun_binding_response(data: &[u8], tx_id: &[u8; 12]) -> Option<SocketAddr> {
+    if data.len() < 20 {
+        return None;
+    }
+    let msg_type = u16::from_be_bytes([data[0], data[1]]);
+    let msg_len = u16::from_be_bytes([data[2], data[3]]) as usize;
+    let cookie = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+    if msg_type != 0x0101 || cookie != 0x2112A442 || &data[8..20] != tx_id {
+        return None;
+    }
+    let end = (20 + msg_len).min(data.len());
+    let mut offset = 20usize;
+    let mut fallback_mapped: Option<SocketAddr> = None;
+    while offset + 4 <= end {
+        let attr_type = u16::from_be_bytes([data[offset], data[offset + 1]]);
+        let attr_len = u16::from_be_bytes([data[offset + 2], data[offset + 3]]) as usize;
+        offset += 4;
+        if offset + attr_len > end {
+            break;
+        }
+        let val = &data[offset..offset + attr_len];
+        if attr_type == 0x0020 && val.len() >= 8 {
+            let family = val[1];
+            let xport = u16::from_be_bytes([val[2], val[3]]) ^ 0x2112;
+            if family == 0x01 && val.len() >= 8 {
+                let cookie_b = 0x2112A442u32.to_be_bytes();
+                let ip = Ipv4Addr::new(
+                    val[4] ^ cookie_b[0],
+                    val[5] ^ cookie_b[1],
+                    val[6] ^ cookie_b[2],
+                    val[7] ^ cookie_b[3],
+                );
+                return Some(SocketAddr::new(IpAddr::V4(ip), xport));
+            } else if family == 0x02 && val.len() >= 20 {
+                let mut mask = [0u8; 16];
+                mask[0..4].copy_from_slice(&0x2112A442u32.to_be_bytes());
+                mask[4..16].copy_from_slice(tx_id);
+                let mut ip_b = [0u8; 16];
+                for i in 0..16 {
+                    ip_b[i] = val[4 + i] ^ mask[i];
+                }
+                return Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(ip_b)), xport));
+            }
+        } else if attr_type == 0x0001 && val.len() >= 8 && val[1] == 0x01 {
+            let port = u16::from_be_bytes([val[2], val[3]]);
+            let ip = Ipv4Addr::new(val[4], val[5], val[6], val[7]);
+            fallback_mapped = Some(SocketAddr::new(IpAddr::V4(ip), port));
+        }
+        offset += (attr_len + 3) & !3;
+    }
+    fallback_mapped
+}
+
+fn read_jstring_vec<'local>(
+    env: &mut JNIEnv<'local>,
+    arr: &JObjectArray<'local>,
+) -> anyhow::Result<Vec<String>> {
+    let len = env.get_array_length(arr)?;
+    let mut out = Vec::with_capacity(len as usize);
+    for i in 0..len {
+        let obj = env.get_object_array_element(arr, i)?;
+        if obj.is_null() {
+            continue;
+        }
+        let s: String = env.get_string(&JString::from(obj))?.into();
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_string());
+        }
+    }
+    Ok(out)
+}
+
 type CallbackReceiver = MpscReceiver<Option<CallbackResult>>;
 
 impl_java_wrapped!(CallbackReceiver, "ptrCallbackReceiver");
@@ -193,18 +311,49 @@ fn init_endpoint_bundle<'local>(
     }
     let _ = relays;
     let runtime = Arc::new(tokio::runtime::Runtime::new()?);
-    let endpoint = runtime.block_on(
-        Endpoint::builder(presets::Minimal)
-            .relay_mode(RelayMode::Disabled)
-            .clear_address_lookup()
-            .alpns(alpns_vec)
-            .bind(),
-    )?;
+    let default_stun = vec![
+        "stun.cloudflare.com:3478".to_string(),
+        "stun.l.google.com:19302".to_string(),
+    ];
+    let probed = stun_probe_servers(&default_stun, Duration::from_millis(800));
+    let mut cached_reflexive: Option<SocketAddr> = None;
+    let endpoint = if let Some((local_port, reflexive)) = probed {
+        let bind_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), local_port);
+        match runtime.block_on(
+            Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Disabled)
+                .clear_address_lookup()
+                .bind_addr(bind_v4)?
+                .alpns(alpns_vec.clone())
+                .bind(),
+        ) {
+            Ok(ep) => {
+                cached_reflexive = Some(reflexive);
+                ep
+            }
+            Err(_) => runtime.block_on(
+                Endpoint::builder(presets::Minimal)
+                    .relay_mode(RelayMode::Disabled)
+                    .clear_address_lookup()
+                    .alpns(alpns_vec)
+                    .bind(),
+            )?,
+        }
+    } else {
+        runtime.block_on(
+            Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Disabled)
+                .clear_address_lookup()
+                .alpns(alpns_vec)
+                .bind(),
+        )?
+    };
     let (sender, receiver) = mpsc_channel();
     let bundle_struct = EndpointBundle {
         runtime,
         endpoint,
         sender,
+        cached_reflexive,
     };
     unsafe {
         bundle_struct.write_to_jobject(env, &bundle)?;
@@ -424,6 +573,172 @@ fn connect_endpoint_bundle<'local>(
     let alpn = env.convert_byte_array(alpn)?;
     let addr: String = env.get_string(&addr)?.into();
     let mut addr: EndpointAddr = EndpointTicket::from_str(&addr)?.into();
+    retain_direct_addrs(&mut addr);
+    if addr.addrs.is_empty() {
+        handle.reject(anyhow!(
+            "share code has no direct IP addresses; direct connection is impossible. Ask the host to check IPv6, UPnP/NAT-PMP/PCP, or port forwarding"
+        ));
+        return Ok(());
+    }
+    bundle.runtime.clone().spawn(async move {
+        match bundle.endpoint.connect(addr, &alpn).await {
+            Ok(conn) => {
+                let conn = IrohConnection {
+                    runtime: bundle.runtime,
+                    connection: conn,
+                    sender: bundle.sender,
+                };
+                handle.resolve(|env| {
+                    let obj = env.new_object("link/e4mc/iroh/Connection", "()V", &[])?;
+                    unsafe {
+                        conn.write_to_jobject(env, &obj)?;
+                    }
+                    Ok(obj)
+                })
+            }
+            Err(e) => handle.reject(e),
+        }
+    });
+    Ok(())
+}
+
+#[export(Java_link_e4mc_iroh_Native_localPortEndpointBundle)]
+fn local_port_endpoint_bundle<'local>(
+    env: &mut JNIEnv<'local>,
+    class: JClass<'local>,
+    bundle: JObject<'local>,
+) -> anyhow::Result<jint> {
+    let bundle = unsafe { EndpointBundle::get_from_jobject(env, &bundle)? };
+    let sockets = bundle.endpoint.bound_sockets();
+    let port = sockets
+        .iter()
+        .find(|s| s.is_ipv4())
+        .or_else(|| sockets.first())
+        .map(|s| s.port() as jint)
+        .unwrap_or(-1);
+    Ok(port)
+}
+
+#[export(Java_link_e4mc_iroh_Native_discoverReflexiveEndpointBundle)]
+fn discover_reflexive_endpoint_bundle<'local>(
+    env: &mut JNIEnv<'local>,
+    class: JClass<'local>,
+    bundle: JObject<'local>,
+    stun_servers: JObjectArray<'local>,
+    timeout_ms: jint,
+    future: JObject<'local>,
+) -> anyhow::Result<()> {
+    let bundle = unsafe { EndpointBundle::get_from_jobject(env, &bundle)? }.clone();
+    let handle = CallbackHandle {
+        future: env.new_global_ref(future)?,
+        sender: bundle.sender.clone(),
+    };
+    let servers = read_jstring_vec(env, &stun_servers)?;
+    let cached = bundle.cached_reflexive;
+    let timeout = Duration::from_millis(timeout_ms.max(200).min(10_000) as u64);
+    bundle.runtime.spawn_blocking(move || {
+        let resolved = cached.or_else(|| stun_probe_servers(&servers, timeout).map(|(_, r)| r));
+        match resolved {
+            Some(addr) => {
+                let s = addr.to_string();
+                handle.resolve(move |env| Ok(env.new_string(s)?.into()));
+            }
+            None => {
+                handle.resolve(|_| Ok(JObject::null()));
+            }
+        }
+    });
+    Ok(())
+}
+
+#[export(Java_link_e4mc_iroh_Native_punchPeersEndpointBundle)]
+fn punch_peers_endpoint_bundle<'local>(
+    env: &mut JNIEnv<'local>,
+    class: JClass<'local>,
+    bundle: JObject<'local>,
+    peer_addrs: JObjectArray<'local>,
+    punch_at_epoch_ms: jlong,
+    duration_ms: jint,
+    interval_ms: jint,
+    future: JObject<'local>,
+) -> anyhow::Result<()> {
+    let bundle = unsafe { EndpointBundle::get_from_jobject(env, &bundle)? }.clone();
+    let handle = CallbackHandle {
+        future: env.new_global_ref(future)?,
+        sender: bundle.sender.clone(),
+    };
+    let raw_addrs = read_jstring_vec(env, &peer_addrs)?;
+    let parsed_addrs: Vec<SocketAddr> = raw_addrs
+        .into_iter()
+        .filter_map(|s| s.parse::<SocketAddr>().ok())
+        .collect();
+    let duration = Duration::from_millis(duration_ms.max(200).min(10_000) as u64);
+    let interval = Duration::from_millis(interval_ms.max(20).min(1000) as u64);
+    let target_ms = punch_at_epoch_ms.max(0) as u128;
+    let rt = bundle.runtime.clone();
+    bundle.runtime.spawn_blocking(move || {
+        if parsed_addrs.is_empty() {
+            handle.resolve(|env| {
+                let obj = env.new_object("java/lang/Integer", "(I)V", &[JValue::Int(0)])?;
+                Ok(obj)
+            });
+            return;
+        }
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        if target_ms > now_ms {
+            let wait_ms = (target_ms - now_ms).min(2000) as u64;
+            if wait_ms > 0 {
+                std::thread::sleep(Duration::from_millis(wait_ms));
+            }
+        }
+        let start = std::time::Instant::now();
+        let dummy_key = iroh::SecretKey::from_bytes(&[0u8; 32]).public();
+        let mut sent: i32 = 0;
+        while start.elapsed() < duration {
+            for peer_sa in &parsed_addrs {
+                let punch_addr = EndpointAddr::new(dummy_key).with_ip_addr(*peer_sa);
+                let ep = bundle.endpoint.clone();
+                rt.spawn(async move {
+                    let _ = ep.connect(punch_addr, b"e4all-punch").await;
+                });
+                sent = sent.saturating_add(1);
+            }
+            std::thread::sleep(interval);
+        }
+        handle.resolve(move |env| {
+            let obj = env.new_object("java/lang/Integer", "(I)V", &[JValue::Int(sent)])?;
+            Ok(obj)
+        });
+    });
+    Ok(())
+}
+
+#[export(Java_link_e4mc_iroh_Native_connectWithCandidatesEndpointBundle)]
+fn connect_with_candidates_endpoint_bundle<'local>(
+    env: &mut JNIEnv<'local>,
+    class: JClass<'local>,
+    bundle: JObject<'local>,
+    addr: JString<'local>,
+    peer_addrs: JObjectArray<'local>,
+    alpn: JByteArray<'local>,
+    future: JObject<'local>,
+) -> anyhow::Result<()> {
+    let bundle = unsafe { EndpointBundle::get_from_jobject(env, &bundle)? }.clone();
+    let handle = CallbackHandle {
+        future: env.new_global_ref(future)?,
+        sender: bundle.sender.clone(),
+    };
+    let alpn = env.convert_byte_array(alpn)?;
+    let addr: String = env.get_string(&addr)?.into();
+    let mut addr: EndpointAddr = EndpointTicket::from_str(&addr)?.into();
+    for raw in read_jstring_vec(env, &peer_addrs)? {
+        if let Ok(sa) = raw.parse::<SocketAddr>() {
+            addr.addrs.insert(iroh::TransportAddr::Ip(sa));
+        }
+    }
     retain_direct_addrs(&mut addr);
     if addr.addrs.is_empty() {
         handle.reject(anyhow!(
